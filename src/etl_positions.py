@@ -1,33 +1,22 @@
+"""ETL: aircraft positions (state vectors) inside the Japan bounding box into fact_flight_position.
+
+Usage: python src/etl_positions.py DAY [--from H] [--hours N]
+Sampling interval: SAMPLE_S environment variable (seconds, default 300).
+"""
+import argparse
 import io
-import logging
-import os
 import sys
 import time
 from datetime import datetime, timezone
 
 import pandas as pd
-import psycopg2
 from pyopensky.trino import Trino
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[logging.StreamHandler(), logging.FileHandler("etl_log.txt", encoding="utf-8")],
-)
-log = logging.getLogger("etl_pos")
+from common import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, SAMPLE_S, connect, setup_logging
 
-LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = 24, 46, 122, 146  # prostokąt Japonii
-SAMPLE_S = 300   # jeden odczyt na samolot co 30 minut
-WINDOW_S = 20     # okno na początku każdego slotu, z którego bierzemy pierwszy odczyt
+WINDOW_S = 20  # window at the start of each slot from which the first reading is taken
 
-
-def connect():
-    return psycopg2.connect(
-        host=os.environ["DW_HOST"], dbname="warehouse",
-        user=os.environ["DW_USER"], password=os.environ["DW_PASSWORD"],
-        sslmode="require",
-    )
+log = setup_logging("etl_positions")
 
 
 def fetch_positions(trino, day, start_hour, hours):
@@ -41,13 +30,13 @@ def fetch_positions(trino, day, start_hour, hours):
           AND lat BETWEEN {LAT_MIN} AND {LAT_MAX}
           AND lon BETWEEN {LON_MIN} AND {LON_MAX}
     """
-    log.info(f"Trino: pobieram pozycje za {day.date()} od {start_hour:02d}:00 UTC ({hours} h), to może potrwać...")
+    log.info(f"Trino: fetching positions for {day.date()} from {start_hour:02d}:00 UTC ({hours} h), this may take a while...")
     t = time.time()
     df = trino.query(sql)
     if df is None or df.empty:
-        log.warning("Trino zwróciło 0 wierszy")
+        log.warning("Trino returned 0 rows")
         return pd.DataFrame()
-    log.info(f"Trino: pobrano {len(df)} wierszy ({time.time() - t:.0f} s)")
+    log.info(f"Trino: fetched {len(df)} rows ({time.time() - t:.0f} s)")
 
     if pd.api.types.is_numeric_dtype(df["time"]):
         ts = pd.to_datetime(df["time"], unit="s", utc=True)
@@ -56,7 +45,7 @@ def fetch_positions(trino, day, start_hour, hours):
     df = df.assign(time=ts.dt.tz_convert(None), icao24=df["icao24"].str.lower())
     df["slot"] = df["time"].dt.floor(f"{SAMPLE_S}s")
     df = df.sort_values("time").drop_duplicates(["icao24", "slot"])
-    log.info(f"Po próbkowaniu co {SAMPLE_S // 60} min: {len(df)} pozycji, {df['icao24'].nunique()} samolotów")
+    log.info(f"After sampling every {SAMPLE_S // 60} min: {len(df)} positions, {df['icao24'].nunique()} aircraft")
     return df[["icao24", "time", "lat", "lon", "baroaltitude", "velocity", "heading", "vertrate", "onground"]]
 
 
@@ -87,31 +76,47 @@ def load_positions(conn, day, df):
     dk = int(day.strftime("%Y%m%d"))
     buf = io.StringIO(df.to_csv(index=False, header=False))
     with conn, conn.cursor() as cur:
-        log.info(f"Baza: wczytuję {len(df)} pozycji do tabeli tymczasowej...")
+        log.info(f"DB: loading {len(df)} positions into the staging table...")
         cur.execute(SQL_STAGE)
         cur.copy_expert("COPY stg_positions FROM STDIN WITH (FORMAT csv)", buf)
         cur.execute(SQL_CLEAR, {"dk": dk})
-        log.info(f"Baza: usunięto {cur.rowcount} starych pozycji tego dnia")
+        log.info(f"DB: removed {cur.rowcount} previous positions of this day")
         cur.execute(SQL_POS, {"dk": dk})
-        log.info(f"Baza: wstawiono {cur.rowcount} pozycji")
+        log.info(f"DB: inserted {cur.rowcount} positions")
         cur.execute("SELECT count(*), count(flight_key) FROM fact_flight_position WHERE date_key = %s", (dk,))
         total, linked = cur.fetchone()
-        log.info(f"Powiązanych z lotem: {linked} z {total}")
+        log.info(f"Linked to a flight: {linked} of {total}")
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Load aircraft positions over Japan for one day.")
+    p.add_argument("day", type=lambda s: datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc),
+                   help="day, YYYY-MM-DD (UTC)")
+    p.add_argument("--from", dest="start_hour", type=int, default=0, help="start hour UTC, 0-23 (default 0)")
+    p.add_argument("--hours", type=int, default=24, help="number of hours (default 24)")
+    args = p.parse_args()
+    if not 0 <= args.start_hour <= 23:
+        p.error("--from must be between 0 and 23 (UTC hour)")
+    if args.hours < 1:
+        p.error("--hours must be at least 1")
+    args.hours = min(args.hours, 24 - args.start_hour)  # the window does not go past the day
+    return args
 
 
 def main():
-    day = datetime.strptime(sys.argv[1], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    start_hour = int(sys.argv[sys.argv.index("--from") + 1]) if "--from" in sys.argv else 0
-    hours = int(sys.argv[sys.argv.index("--hours") + 1]) if "--hours" in sys.argv else 24
-    if not 0 <= start_hour <= 23:
-        sys.exit("--from musi być z zakresu 0-23 (godzina UTC)")
-    hours = min(hours, 24 - start_hour)  # okno nie wychodzi poza dzień
-    log.info(f"Start: pozycje za {day.date()}, od {start_hour:02d}:00 UTC, godzin: {hours}")
-    df = fetch_positions(Trino(), day, start_hour, hours)
+    args = parse_args()
+    log.info(f"Start: positions for {args.day.date()}, from {args.start_hour:02d}:00 UTC, hours: {args.hours}, "
+             f"sampling: {SAMPLE_S} s")
+    df = fetch_positions(Trino(), args.day, args.start_hour, args.hours)
     if df.empty:
-        sys.exit("Brak danych, nic nie ładuję")
-    load_positions(connect(), day, df)
-    log.info("Koniec")
+        sys.exit("No data, nothing loaded")  # exit code 1
+    conn = connect()
+    try:
+        load_positions(conn, args.day, df)
+    finally:
+        conn.close()
+    log.info("Finished")
 
 
-main()
+if __name__ == "__main__":
+    main()

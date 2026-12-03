@@ -1,0 +1,9 @@
+.git
+.venv
+infra
+dane
+*.csv
+*.env
+.env
+__pycache__
+*.tfstate*

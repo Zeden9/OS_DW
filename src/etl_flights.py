@@ -1,42 +1,33 @@
-import io
-import os
-import sys
-from datetime import datetime, timedelta, timezone
-import time
-import logging
+"""ETL: flights to/from Japan from OpenSky Trino into fact_flight (one transaction per day).
 
+Usage: python src/etl_flights.py START [END] [--force]
+"""
+import argparse
+import io
+import sys
+import time
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
-import psycopg2
 from pyopensky.trino import Trino
 
-# Sprawdź w flights.columns, czy nazwy się zgadzają
+from common import connect, setup_logging
+
 DEP_COL, ARR_COL = "departure", "arrival"
-JAPAN = ("RJ", "RO")  # prefiksy ICAO lotnisk Japonii
+JAPAN = ("RJ", "RO")  # ICAO prefixes of Japanese airports
+MAX_DAYS = 30
 
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[logging.StreamHandler(), logging.FileHandler("etl_log.txt", encoding="utf-8")],
-)
-log = logging.getLogger("etl")
-
-
-def connect():
-    return psycopg2.connect(
-        host=os.environ["DW_HOST"], dbname="warehouse",
-        user=os.environ["DW_USER"], password=os.environ["DW_PASSWORD"],
-        sslmode="require",
-    )
+log = setup_logging("etl_flights")
 
 
 def fetch_day(trino, day):
     t = time.time()
-    log.info(f"Trino: pobieram loty z całego świata za {day.date()}...")
+    log.info(f"Trino: fetching worldwide flights for {day.date()}...")
     df = trino.flightlist(day, day + timedelta(days=1))
-    log.info(f"Trino: pobrano {len(df)} lotów ({time.time() - t:.0f} s)")
+    if df is None or df.empty:
+        # No flights worldwide means missing data, not a quiet day: fail so the day is not marked as done
+        raise RuntimeError("Trino returned no flights")
+    log.info(f"Trino: fetched {len(df)} flights ({time.time() - t:.0f} s)")
     dep = df[DEP_COL].fillna("")
     arr = df[ARR_COL].fillna("")
     df = df[dep.str.startswith(JAPAN) | arr.str.startswith(JAPAN)]
@@ -49,7 +40,7 @@ def fetch_day(trino, day):
         "arr_icao": df[ARR_COL],
     })
     out = out[out["first_seen"].dt.date == day.date()]
-    log.info(f"Filtr Japonii: zostało {len(out)} lotów")
+    log.info(f"Japan filter: {len(out)} flights left")
     return out
 
 
@@ -109,49 +100,62 @@ def load_day(conn, day, flights):
     dk = int(day.strftime("%Y%m%d"))
     buf = io.StringIO(flights.to_csv(index=False, header=False))
     with conn, conn.cursor() as cur:
-        log.info(f"Baza: wczytuję {len(flights)} lotów do tabeli tymczasowej...")
+        log.info(f"DB: loading {len(flights)} flights into the staging table...")
         cur.execute(SQL_STAGE)
         cur.copy_expert("COPY stg_flights FROM STDIN WITH (FORMAT csv)", buf)
-        log.info("Baza: usuwam poprzednie loty tego dnia...")
         cur.execute(SQL_CLEAR, {"dk": dk})
-        log.info(f"Baza: usunięto {cur.rowcount} wierszy")
+        log.info(f"DB: removed {cur.rowcount} previous flights of this day")
         cur.execute(SQL_ROUTES)
-        log.info(f"Baza: nowe trasy w dim_route: {cur.rowcount}")
+        log.info(f"DB: new routes in dim_route: {cur.rowcount}")
         cur.execute(SQL_FACT, {"dk": dk})
-        log.info(f"Baza: wstawiono {cur.rowcount} lotów do fact_flight")
+        log.info(f"DB: inserted {cur.rowcount} flights into fact_flight")
         cur.execute(SQL_DAILY, {"dk": dk})
-        log.info("Baza: zaktualizowano fact_daily_traffic")
+        log.info("DB: fact_daily_traffic updated")
+
+
+def parse_date(s):
+    return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Load flights to/from Japan into the warehouse.")
+    p.add_argument("start", type=parse_date, help="first day, YYYY-MM-DD (UTC)")
+    p.add_argument("end", type=parse_date, nargs="?", help="last day, YYYY-MM-DD (default: start)")
+    p.add_argument("--force", action="store_true", help="reload days that are already in the database")
+    args = p.parse_args()
+    args.end = args.end or args.start
+    if args.end < args.start:
+        p.error("end is before start")
+    if (args.end - args.start).days + 1 > MAX_DAYS:
+        p.error(f"maximum {MAX_DAYS} days per run")
+    return args
 
 
 def main():
-    start = datetime.strptime(sys.argv[1], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    end = datetime.strptime(sys.argv[2], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    force = "--force" in sys.argv
-    total = (end - start).days + 1
-    if total > 30:
-        sys.exit("Maksymalnie 30 dni")
-    log.info(f"Start: {start.date()} - {end.date()} ({total} dni), force={force}")
+    args = parse_args()
+    total = (args.end - args.start).days + 1
+    log.info(f"Start: {args.start.date()} - {args.end.date()} ({total} days), force={args.force}")
     trino, conn = Trino(), connect()
-    log.info("Połączono z Trino i z bazą")
+    log.info("Connected to Trino and the database")
     t0 = time.time()
     failed = []
     for i in range(total):
-        day = start + timedelta(days=i)
+        day = args.start + timedelta(days=i)
         dk = int(day.strftime("%Y%m%d"))
-        log.info(f"=== Dzień {i + 1}/{total}: {day.date()} ===")
+        log.info(f"=== Day {i + 1}/{total}: {day.date()} ===")
         try:
             with conn, conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM fact_daily_traffic WHERE date_key = %s", (dk,))
                 done = cur.fetchone() is not None
-            if done and not force:
-                log.info("Już w bazie, pomijam")
+            if done and not args.force:
+                log.info("Already in the database, skipping")
             else:
                 t = time.time()
                 flights = fetch_day(trino, day)
                 load_day(conn, day, flights)
-                log.info(f"Gotowe: {len(flights)} lotów w {time.time() - t:.0f} s")
-        except Exception as e:
-            log.exception(f"BŁĄD dnia {day.date()}")
+                log.info(f"Done: {len(flights)} flights in {time.time() - t:.0f} s")
+        except Exception:
+            log.exception(f"ERROR on {day.date()}")
             failed.append(str(day.date()))
             try:
                 conn.rollback()
@@ -159,8 +163,12 @@ def main():
                 conn = connect()
         elapsed = time.time() - t0
         left = elapsed / (i + 1) * (total - i - 1)
-        log.info(f"Postęp: {i + 1}/{total}, upłynęło {elapsed / 60:.1f} min, zostało ok. {left / 60:.1f} min")
-    log.info(f"Koniec. Dni z błędem: {failed if failed else 'brak'}")
+        log.info(f"Progress: {i + 1}/{total}, elapsed {elapsed / 60:.1f} min, about {left / 60:.1f} min left")
+    conn.close()
+    log.info(f"Finished. Failed days: {failed if failed else 'none'}")
+    if failed:
+        sys.exit(1)  # non-zero exit code -> Azure marks the job execution as failed
 
 
-main()
+if __name__ == "__main__":
+    main()

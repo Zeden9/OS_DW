@@ -1,0 +1,23 @@
+# Build from the repo root:  docker build -f docker/Dockerfile -t osdw:local .
+FROM python:3.13-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MPLBACKEND=Agg \
+    RESULTS_DIR=/app/results
+
+RUN useradd --create-home app
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+COPY src/ ./src/
+COPY docker/entrypoint.py ./entrypoint.py
+RUN mkdir -p /app/results && chown app:app /app/results
+
+USER app
+ENTRYPOINT ["python", "/app/entrypoint.py"]
+CMD ["python", "src/etl_flights.py", "--help"]

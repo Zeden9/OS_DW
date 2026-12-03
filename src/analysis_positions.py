@@ -1,9 +1,14 @@
-import os
+"""Position analysis from the warehouse: charts for one day (or part of a day).
+
+Usage: python src/analysis_positions.py DAY [--from H] [--hours N] [--show]
+Charts are saved in RESULTS_DIR (default ./results)/positions_<day>/.
+"""
+import argparse
 import sys
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import matplotlib
+
 SHOW = "--show" in sys.argv
 if not SHOW:
     matplotlib.use("Agg")
@@ -11,11 +16,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.colors import LogNorm
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
+from sqlalchemy import text
 
-LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = 24, 46, 122, 146  # as in etl_positions.py
-SLOT = "30min"
+from common import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, SAMPLE_S, get_engine, results_dir
+
+# The ETL keeps one position per aircraft per SAMPLE_S slot, so counting rows per slot of the
+# same length gives the number of aircraft.
+SLOT = f"{SAMPLE_S}s"
 
 SQL_POS = """
 SELECT p.time, p.latitude, p.longitude, p.baro_altitude_m, p.velocity_ms,
@@ -33,15 +40,6 @@ WHERE country_code = 'JP' AND airport_type IN ('large_airport', 'medium_airport'
 """
 
 
-def get_engine():
-    return create_engine(URL.create(
-        "postgresql+psycopg2",
-        username=os.environ["DW_USER"], password=os.environ["DW_PASSWORD"],
-        host=os.environ["DW_HOST"], database="warehouse",
-        query={"sslmode": "require"},
-    ))
-
-
 def save_figure(fig, out, filename):
     fig.savefig(out / filename, dpi=150, bbox_inches="tight")
     if not SHOW:
@@ -49,7 +47,7 @@ def save_figure(fig, out, filename):
 
 
 def density_map(df, airports, out, title):
-    fig, ax = plt.subplots(figsize=(30,27))
+    fig, ax = plt.subplots(figsize=(30, 27))
     ax.set_facecolor("#111111")
     h = ax.hist2d(df["longitude"], df["latitude"], bins=[250, 200],
                   range=[[LON_MIN, LON_MAX], [LAT_MIN, LAT_MAX]],
@@ -63,12 +61,10 @@ def density_map(df, airports, out, title):
     ax.set_aspect(1 / np.cos(np.radians(35)))
     ax.set_xlabel("Longitude"); ax.set_ylabel("Latitude")
     ax.set_title(f"Traffic density over Japan ({title})")
-    # fig.savefig(out / "positions_1_density_map.png", dpi=70, bbox_inches="tight")
     save_figure(fig, out, "positions_1_density_map.png")
 
 
 def aircraft_count_over_time(df, out, title):
-    # In the ETL, one position is selected per aircraft per slot, so rows represent aircraft.
     g = (df.assign(slot=df["time"].dt.floor(SLOT))
            .groupby(["slot", "on_ground"]).size().unstack(fill_value=0)
            .reindex(columns=[False, True], fill_value=0))
@@ -98,9 +94,7 @@ def altitude_distribution(df, out, title):
 def by_flight_type(df, out, title):
     names = {"domestic": "Domestic", "same_continent": "Same continent",
              "intercontinental": "Intercontinental"}
-    # flight_type = df["flight_scope"].map(names).fillna("Not found in flight database")
-    flight_type = df["flight_scope"].dropna().map(names)
-    counts = flight_type.value_counts()
+    counts = df["flight_scope"].dropna().map(names).value_counts()
     print("\nPositions by flight type:\n", counts)
     fig, ax = plt.subplots(figsize=(10, 5))
     ax.bar(counts.index, counts.values, color="darkorange")
@@ -110,17 +104,26 @@ def by_flight_type(df, out, title):
     save_figure(fig, out, "positions_4_flight_type.png")
 
 
+def parse_args():
+    p = argparse.ArgumentParser(description="Position charts for one day from the warehouse.")
+    p.add_argument("day", type=lambda s: datetime.strptime(s, "%Y-%m-%d"), help="day, YYYY-MM-DD (UTC)")
+    p.add_argument("--from", dest="start_hour", type=int, default=0, help="start hour UTC, 0-23 (default 0)")
+    p.add_argument("--hours", type=int, default=24, help="number of hours (default 24)")
+    p.add_argument("--show", action="store_true", help="show charts in a window (local use only)")
+    args = p.parse_args()
+    if not 0 <= args.start_hour <= 23:
+        p.error("--from must be between 0 and 23 (UTC hour)")
+    args.hours = max(1, min(args.hours, 24 - args.start_hour))
+    return args
+
+
 def main():
-    if len(sys.argv) < 2:
-        sys.exit("Usage: python analysis_positions.py YYYY-MM-DD [--from H] [--hours N] [--show]")
-    day = datetime.strptime(sys.argv[1], "%Y-%m-%d")
-    start_hour = int(sys.argv[sys.argv.index("--from") + 1]) if "--from" in sys.argv else 0
-    hours = int(sys.argv[sys.argv.index("--hours") + 1]) if "--hours" in sys.argv else 24
+    args = parse_args()
+    day, start_hour, hours = args.day, args.start_hour, args.hours
     t0 = day + timedelta(hours=start_hour)
     t1 = t0 + timedelta(hours=hours)
-    title = f"{day:%Y-%m-%d}, {start_hour:02d}:00-{(start_hour + hours) % 24 or 24:02d}:00 UTC"
-    out = Path("results") / f"positions_{day:%Y-%m-%d}"
-    out.mkdir(parents=True, exist_ok=True)
+    title = f"{day:%Y-%m-%d}, {start_hour:02d}:00-{start_hour + hours:02d}:00 UTC"
+    out = results_dir(f"positions_{day:%Y-%m-%d}")
 
     engine = get_engine()
     df = pd.read_sql(text(SQL_POS), engine, params={"t0": t0, "t1": t1})
@@ -143,4 +146,5 @@ def main():
         plt.show()
 
 
-main()
+if __name__ == "__main__":
+    main()
