@@ -9,3 +9,4 @@ infra/.terraform/providers/registry.terraform.io/hashicorp/azurerm/4.81.0/window
 infra/terraform.tfstate
 infra/terraform.tfstate.backup
 docker/local.env
+infra/.terraform/providers/registry.terraform.io/azure/azapi/2.14.0/windows_amd64/terraform-provider-azapi_v2.14.0.exe

@@ -15,3 +15,13 @@ variable "db_admin_password" {
   sensitive = true
 }
 variable "my_ip" { type = string }
+
+variable "image" {
+  type    = string
+  default = "ghcr.io/zeden9/osdw:latest"
+}
+variable "opensky_username" { type = string }
+variable "opensky_password" {
+  type      = string
+  sensitive = true
+}

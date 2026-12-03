@@ -9,6 +9,9 @@ resource "azurerm_postgresql_flexible_server" "pg" {
   storage_mb                    = 32768
   backup_retention_days         = 7
   public_network_access_enabled = true
+  lifecycle {
+    ignore_changes = [zone]
+  }
 }
 
 resource "azurerm_postgresql_flexible_server_database" "dw" {
