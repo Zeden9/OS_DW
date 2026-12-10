@@ -10,3 +10,7 @@ infra/terraform.tfstate
 infra/terraform.tfstate.backup
 docker/local.env
 infra/.terraform/providers/registry.terraform.io/azure/azapi/2.14.0/windows_amd64/terraform-provider-azapi_v2.14.0.exe
+
+data/
+src/__pycache__/download_flights.cpython-310.pyc
+src/__pycache__/common.cpython-313.pyc

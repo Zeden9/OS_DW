@@ -25,3 +25,7 @@ variable "opensky_password" {
   type      = string
   sensitive = true
 }
+variable "adf_name" {
+  type    = string
+  default = "adf-osdw-4821" # globally unique
+}
