@@ -10,7 +10,6 @@ resource "azurerm_storage_container" "raw" {
   container_access_type = "private"
 }
 
-# You (the account logged in to az CLI) may upload to the storage account without account keys
 resource "azurerm_role_assignment" "me_blob_writer" {
   scope                = azurerm_storage_account.st.id
   role_definition_name = "Storage Blob Data Contributor"
@@ -27,7 +26,6 @@ resource "azurerm_data_factory" "adf" {
   }
 }
 
-# ADF reads the Parquet files with its managed identity (no keys stored in ADF)
 resource "azurerm_role_assignment" "adf_blob_reader" {
   scope                = azurerm_storage_account.st.id
   role_definition_name = "Storage Blob Data Reader"
@@ -41,8 +39,7 @@ resource "azurerm_data_factory_linked_service_azure_blob_storage" "raw" {
   use_managed_identity = true
 }
 
-# Azure Database for PostgreSQL connector version 2.0 (needed for the Script activity).
-# azurerm has no resource for this connector version, so it is created through azapi.
+# Azure Database for PostgreSQL connector version 2.0.
 resource "azapi_resource" "ls_warehouse" {
   type      = "Microsoft.DataFactory/factories/linkedservices@2018-06-01"
   name      = "ls_pg_warehouse"
@@ -64,7 +61,7 @@ resource "azapi_resource" "ls_warehouse" {
     }
   }
 
-  # Kept out of the plan output; still stored in the local terraform.tfstate
+  
   sensitive_body = {
     properties = {
       typeProperties = {
@@ -81,7 +78,7 @@ resource "azapi_resource" "ls_warehouse" {
 # Datasets, pipeline and trigger: a _SUCCESS marker in raw/flights/.../day=DD/ loads that day.
 # ---------------------------------------------------------------------------
 
-# One day's Parquet file; the folder (flights/year=YYYY/month=MM/day=DD) is a parameter
+# One day's Parquet file
 resource "azurerm_data_factory_dataset_parquet" "raw_flights" {
   name                = "ds_raw_flights"
   data_factory_id     = azurerm_data_factory.adf.id
@@ -165,7 +162,6 @@ resource "azurerm_data_factory_pipeline" "load_flights" {
           }
         }
         enableStaging = false
-        # Explicit mapping: the staging column "day" is computed in PostgreSQL, not copied
         translator = {
           type = "TabularTranslator"
           mappings = [for c in ["icao24", "callsign", "first_seen", "last_seen", "dep_icao", "arr_icao"] :
@@ -198,7 +194,7 @@ resource "azurerm_data_factory_trigger_blob_event" "flights_uploaded" {
   events                = ["Microsoft.Storage.BlobCreated"]
   blob_path_begins_with = "/${azurerm_storage_container.raw.name}/blobs/flights/"
   blob_path_ends_with   = "_SUCCESS"
-  ignore_empty_blobs    = true # the marker written by upload_flights.py is never empty
+  ignore_empty_blobs    = true 
   activated             = true
 
   pipeline {
